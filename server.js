@@ -6,7 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
@@ -16,8 +16,6 @@ const TRASH = join(DATA, "trash");
 const FOCUS = join(DATA, "focus.json");
 const CONFIG = resolve(process.env.TASK_BOARD_CONFIG || join(ROOT, "config.json"));
 const PORT = Number(process.env.PORT || 4747);
-const LOCAL_T3 = join(homedir(), ".local/bin/t3");
-const T3 = process.env.T3_BIN || (existsSync(LOCAL_T3) ? LOCAL_T3 : "t3");
 
 const STATUSES = ["idea", "info", "ready", "running", "blocked", "done"];
 const SECTIONS = { goal: "Goal", context: "Context", missing: "Still missing", done: "Done when" };
@@ -113,7 +111,7 @@ async function listTasks() {
 
 // ---------- config and projects ----------
 
-const expand = (p) => resolve(p.replace(/^~(?=\/|$)/, homedir()));
+const expand = (p) => resolve(p.replace(/^~(?=[\\/]|$)/, homedir()));
 const readJson = async (path, fallback) => {
   try {
     return JSON.parse(await readFile(path, "utf8"));
@@ -149,9 +147,45 @@ const projectPath = async (name) => {
 
 // ---------- T3 Code ----------
 
-function t3(args, input) {
+// Windows gets a `t3.cmd`. Node only runs those through a shell, which would reinterpret task text
+// in the arguments, so this reads which program the launcher starts and that is run directly.
+// Knows the launcher T3 Code writes, and the ones npm and pnpm write.
+export function readLauncher(path, text) {
+  const literal = (s) => s.replaceAll("%%", "%");
+  const env = {};
+  for (const [, unlessSet, key, value] of text.matchAll(/^(if not defined \w+ )?set "(T3CODE_\w+|ELECTRON_RUN_AS_NODE)=([^"\r\n]*)"/gim))
+    if (!unlessSet || !process.env[key]) env[key] = literal(value);
+  const direct = /^@?"((?!%\w)[^"\r\n]+)"(?:[ \t]+"([^"\r\n]+)")?[ \t]+%\*/m.exec(text);
+  if (direct) return { file: literal(direct[1]), args: direct[2] ? [literal(direct[2])] : [], env };
+  const script = /"%(?:dp0%|~dp0)\\?([^"\r\n]+\.[cm]?js)"[ \t]+%\*/i.exec(text);
+  if (script) return { file: process.execPath, args: [join(dirname(path), script[1].replaceAll("\\", sep))], env };
+  throw new HttpError(502, `Couldn't tell what ${path} runs. Set T3_BIN to the t3 program it starts.`);
+}
+
+// Looked up on every call, because a T3 Code update can move the program.
+async function findT3() {
+  const set = process.env.T3_BIN;
+  let path = set;
+  if (process.platform === "win32") {
+    const folders = [...(process.env.PATH || "").split(delimiter).filter(Boolean), join(homedir(), ".t3", "bin")];
+    const names = set ? (extname(set) ? [set] : [`${set}.exe`, `${set}.cmd`]) : ["t3.exe", "t3.cmd"];
+    path = [...(set ? names : []), ...folders.flatMap((f) => names.map((n) => join(f, n)))].find((p) => existsSync(p)) || set || "t3";
+  } else if (!set) {
+    const local = join(homedir(), ".local/bin/t3");
+    path = existsSync(local) ? local : "t3";
+  }
+  if (/\.(cmd|bat)$/i.test(path)) return readLauncher(path, await readFile(path, "utf8"));
+  if (/\.[cm]?js$/i.test(path)) return { file: process.execPath, args: [path] };
+  return { file: path, args: [] };
+}
+
+async function t3(args, input) {
+  const run = await findT3().catch((e) => {
+    throw e.code === "ENOENT" ? new HttpError(502, "The t3 command wasn't found on this machine.") : e;
+  });
+  const options = { cwd: homedir(), env: { ...process.env, ...run.env }, timeout: 60_000, maxBuffer: 64 << 20, windowsHide: true };
   return new Promise((ok, fail) => {
-    const child = execFile(T3, args, { cwd: homedir(), timeout: 60_000, maxBuffer: 64 << 20 }, (err, out, errOut) => {
+    const child = execFile(run.file, [...run.args, ...args], options, (err, out, errOut) => {
       if (!err) return ok(out);
       if (err.code === "ENOENT") return fail(new HttpError(502, "The t3 command wasn't found on this machine."));
       const text = (errOut || out || err.message).trim();
@@ -174,6 +208,8 @@ export function threadState(t) {
   return "working";
 }
 
+const readThread = async (id, messages) => JSON.parse(await t3(["thread", "show", id, "--messages", String(messages), "--json"]));
+const listThreads = async (path) => JSON.parse(await t3(["thread", "list", "--project", path, "--json"]));
 const lastWords = (messages) => messages.findLast((m) => m.role === "assistant" && m.text)?.text.slice(0, 400) || "";
 
 // The list has no messages, so a thread is only read again when it has changed.
@@ -181,7 +217,7 @@ async function refreshOne(task, found) {
   const old = live.get(task.id);
   const state = threadState(found);
   if (old?.at && old.at === found.updatedAt) return live.set(task.id, { ...old, state });
-  const { messages = [] } = JSON.parse(await t3(["thread", "show", task.thread, "--messages", "10", "--json"]));
+  const { messages = [] } = await readThread(task.thread, 10);
   live.set(task.id, { state, say: lastWords(messages) || old?.say || "", at: found.updatedAt });
 }
 
@@ -190,15 +226,20 @@ async function refreshThreads() {
   await Promise.all(
     [...new Set(running.map((t) => t.project))].map(async (name) => {
       const mine = running.filter((t) => t.project === name);
+      const lost = (task) => live.set(task.id, { ...live.get(task.id), state: "unreadable", at: "" });
       try {
-        const threads = JSON.parse(await t3(["thread", "list", "--project", await projectPath(name), "--json"]));
+        // No such project here or in T3 is fine: the thread may belong to another one.
+        const threads = await projectPath(name).then(listThreads).catch((e) => {
+          if (e.status === 400 || e.code === "not-in-t3") return [];
+          throw e;
+        });
         for (const task of mine) {
+          // A task moved to another project after it started is missing from that project's list.
           const found = threads.find((x) => x.threadId === task.thread);
-          if (!found) live.set(task.id, { state: "unreadable" });
-          else await refreshOne(task, found);
+          await (found ? refreshOne(task, found) : readThread(task.thread, 1).then((x) => refreshOne(task, x.thread))).catch(() => lost(task));
         }
       } catch {
-        for (const task of mine) live.set(task.id, { ...live.get(task.id), state: "unreadable", at: "" });
+        mine.forEach(lost);
       }
     }),
   );
@@ -214,6 +255,84 @@ function refreshSoon() {
       refreshedAt = Date.now();
     });
 }
+
+// ---------- most used projects ----------
+
+const USUAL = 6;
+const HALF_LIFE = 14; // days until a thread or task counts half as much
+let threadDates = new Map(); // project name -> when each of its T3 threads was last active
+let countedAt = 0;
+let counting = false;
+
+async function countThreads() {
+  const queue = await listProjects(await config());
+  const found = [];
+  const worker = async () => {
+    for (let p; (p = queue.shift()); ) {
+      const threads = await listThreads(p.path).catch(() => []);
+      if (threads.length) found.push({ name: p.name, id: threads[0].projectId, dates: threads.map((t) => t.updatedAt) });
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  // Folders inside one T3 project all list the same threads, which doesn't show which folder is used.
+  const alone = found.filter((f) => found.filter((x) => x.id === f.id).length === 1);
+  if (found.length) threadDates = new Map(alone.map((f) => [f.name, f.dates]));
+  return found.length > 0;
+}
+
+// Every ten minutes while a page is open, or after one minute if T3 had nothing to say.
+function countSoon() {
+  if (counting || Date.now() < countedAt) return;
+  counting = true;
+  countThreads()
+    .catch(() => false)
+    .then((ok) => {
+      counting = false;
+      countedAt = Date.now() + (ok ? 600_000 : 60_000);
+    });
+}
+
+export function mostUsed(names, tasks, dates, now = Date.now()) {
+  const score = new Map(names.map((n) => [n, 0]));
+  const add = (name, iso) => {
+    const days = Math.max(0, now - Date.parse(iso)) / 864e5;
+    if (score.has(name) && !isNaN(days)) score.set(name, score.get(name) + 0.5 ** (days / HALF_LIFE));
+  };
+  for (const [name, list] of dates) for (const iso of list) add(name, iso);
+  for (const t of tasks) add(t.project, t.updated || t.created);
+  return names.filter((n) => score.get(n) > 0).sort((a, b) => score.get(b) - score.get(a)).slice(0, USUAL);
+}
+
+// ---------- new releases ----------
+
+const REPO = "mezza9/taskboard";
+const RELEASES = process.env.TASK_BOARD_RELEASES || `https://api.github.com/repos/${REPO}/releases/latest`;
+const { version: VERSION } = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8"));
+let release = null; // { version, url } when it is newer than this copy
+let checkAt = 0;
+
+export function isNewer(a, b) {
+  const [x, y] = [a, b].map((v) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v)?.slice(1).map(Number));
+  if (!x || !y) return false;
+  const i = x.findIndex((n, k) => n !== y[k]);
+  return i >= 0 && x[i] > y[i];
+}
+
+// Once a day while a page is open. Sends nothing about this machine or its tasks.
+function checkSoon() {
+  if (Date.now() < checkAt) return;
+  checkAt = Date.now() + 864e5;
+  fetch(RELEASES, { headers: { accept: "application/vnd.github+json", "user-agent": "taskboard" }, signal: AbortSignal.timeout(10_000) })
+    .then(async (res) => {
+      if (res.status === 404) return; // nothing released yet
+      if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+      const { tag_name: tag } = await res.json();
+      release = isNewer(tag, VERSION) ? { version: tag.replace(/^v/, ""), url: `https://github.com/${REPO}/releases/tag/${tag}` } : null;
+    })
+    .catch(() => (checkAt = Date.now() + 36e5)); // offline, so try again in an hour
+}
+
+// ---------- starting and reading threads ----------
 
 export function buildPrompt(task) {
   const out = [task.title];
@@ -254,7 +373,7 @@ const MESSAGES = 60;
 async function showThread(id) {
   const task = await readTask(id);
   if (!THREAD_ID.test(task.thread || "")) throw new HttpError(400, "This task has no thread yet.");
-  const { thread, messages = [] } = JSON.parse(await t3(["thread", "show", task.thread, "--messages", String(MESSAGES), "--json"]));
+  const { thread, messages = [] } = await readThread(task.thread, MESSAGES);
   const state = threadState(thread);
   live.set(id, { state, say: lastWords(messages), at: thread.updatedAt });
   if (thread.link && thread.link !== task.link) await update(id, { link: thread.link });
@@ -275,15 +394,20 @@ const text = (v, max = 200_000) => {
 
 async function state() {
   refreshSoon();
+  countSoon();
   const cfg = await config();
+  const updates = cfg.checkForUpdates !== false;
+  if (updates) checkSoon();
   const [tasks, projects, focus] = await Promise.all([listTasks(), listProjects(cfg), readJson(FOCUS, { date: "", projects: [] })]);
   return {
     tasks: tasks.map((t) => ({ ...t, state: t.thread ? live.get(t.id)?.state || "unknown" : "", say: live.get(t.id)?.say || "" })),
     projects: projects.map((p) => p.name),
+    usual: mostUsed(projects.map((p) => p.name), tasks, threadDates),
     models: (cfg.models || []).map(({ id, name, efforts }) => ({ id, name, efforts })),
     focus,
     focusLimit: cfg.focusLimit || 5,
     today: today(),
+    release: updates ? release : null,
   };
 }
 

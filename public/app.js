@@ -93,7 +93,7 @@ const stored = (key, fallback) => { try { return JSON.parse(localStorage.getItem
 const store = (key, value) => localStorage.setItem(key, JSON.stringify(value));
 
 let data = null;
-const S = { view: "board", filter: "today", open: null, shut: new Set(), all: new Set(), showDone: false, editing: false, showBrief: false, fold: stored("fold", {}) };
+const S = { view: "board", filter: "today", open: null, shut: new Set(), all: new Set(), showDone: false, editing: false, showBrief: false, find: "", more: false, fold: stored("fold", {}) };
 const parts = (t) => [!!t.goal, !!t.context, !!t.goal && !t.missing, !!t.done];
 const task = (id) => data.tasks.find((t) => t.id === id);
 const kind = (t) => (t.status === "running" ? (t.thread ? t.state : "unstarted") : t.status);
@@ -124,6 +124,15 @@ function letters(name) {
   return (words.length > 1 ? words[0][0] + words[1][0] : (words[0] || name).slice(0, 2)).toUpperCase();
 }
 const tile = (p) => el("span", { className: `tile${p ? "" : " none"}`, textContent: p ? letters(p) : "", style: { "--p": p ? colorOf(p) : "transparent" }, aria: { hidden: "true" } });
+
+// ---------- which projects to offer ----------
+// Every folder is a project, so lists start with today's and the most used. Searching finds the rest.
+const FEW = 8;
+const matches = (q) => (name) => q.toLowerCase().split(/\s+/).every((w) => name.toLowerCase().includes(w));
+function shortlist() {
+  const list = [...new Set([...data.focus.projects, ...data.usual])];
+  return data.projects.length <= FEW || !list.length ? [...new Set([...list, ...data.projects])] : list;
+}
 
 // ---------- times ----------
 function ago(iso, short) {
@@ -235,6 +244,7 @@ const edits = new Map(); // task id -> fields changed here and not saved yet
 async function load() {
   const ticket = ++latest;
   const next = await call("GET", "state");
+  next.usual ||= []; // the server is older than this page until it is restarted
   const text = JSON.stringify(next);
   if (ticket !== latest || text === raw) return; // a newer load has started, or nothing changed
   raw = text;
@@ -295,7 +305,7 @@ const ident = (n) => n.dataset.id || n.dataset.fold || n.ariaLabel || n.textCont
 function keepFocus(root, fn) {
   const was = root.contains(document.activeElement) ? document.activeElement : null;
   fn();
-  if (was && !was.isConnected) [...root.querySelectorAll(was.tagName)].find((n) => ident(n) === ident(was))?.focus({ preventScroll: true });
+  if (was && document.activeElement !== was) (was.isConnected ? was : [...root.querySelectorAll(was.tagName)].find((n) => ident(n) === ident(was)))?.focus({ preventScroll: true });
 }
 function redraw() {
   if (held || dragging || closeMenu) { stale = true; return; }
@@ -309,22 +319,32 @@ function redraw() {
 }
 
 // ---------- menu ----------
+// `items` is a list, or for projects a function of the search text that returns one.
 let closeMenu = null;
 function menu(anchor, items, note) {
   const again = anchor.getAttribute("aria-expanded") === "true";
   closeMenu?.();
   if (again) return;
-  const box = el("div", { className: "menu", aria: { role: "menu" } }, note && el("p", { textContent: note }),
-    items.map((it) => el("button", { onclick: () => { close(true); it.pick(); }, aria: { role: "menuitemradio", checked: String(!!it.on) } },
-      it.icon, it.label, it.on && el("span", { className: "tick" }, icon("check", 14)))));
+  const from = typeof items === "function" ? items : () => items;
+  const find = from === items && data.projects.length > FEW && el("input", { className: "find", placeholder: `Search ${data.projects.length} projects`, autocomplete: "off", aria: { label: "Search projects" }, oninput: () => fill() });
+  const list = el("div", { className: "menu-list" });
+  let btns = [];
+  const fill = (all) => {
+    btns = from(find ? find.value.trim() : "", all).map((it) => el("button", { type: "button", onclick: () => { if (it.all) { fill(true); find.focus(); } else { close(true); it.pick(); } }, aria: it.all ? { role: "menuitem" } : { role: "menuitemradio", checked: String(!!it.on) } },
+      it.icon, el("span", { className: "cut", textContent: it.label }), it.on && el("span", { className: "tick" }, icon("check", 14))));
+    list.replaceChildren(...(btns.length ? btns : [el("p", { textContent: "No project matches." })]));
+    list.scrollTop = 0;
+  };
+  const box = el("div", { className: `menu${find ? " finds" : ""}`, aria: { role: "menu" } }, note && el("p", { textContent: note }), find, list);
+  fill();
   (anchor.closest("dialog") || document.body).append(box);
   const a = anchor.getBoundingClientRect(), b = box.getBoundingClientRect();
   // A dialog in the top layer is still positioned from the window here, since it has no transform.
   box.style.left = `${Math.max(8, Math.min(a.left, innerWidth - b.width - 8))}px`;
   box.style.top = `${a.bottom + 5 + b.height > innerHeight - 8 ? Math.max(8, a.top - b.height - 5) : a.bottom + 5}px`;
+  if (find) Object.assign(box.style, { width: `${b.width}px`, height: `${b.height}px` }); // keeps still while searching
   anchor.setAttribute("aria-expanded", "true");
-  const btns = [...box.querySelectorAll("button")];
-  (btns.find((x) => x.ariaChecked === "true") || btns[0])?.focus();
+  (find || btns.find((x) => x.ariaChecked === "true") || btns[0])?.focus();
   const outside = (e) => { if (!box.contains(e.target) && !anchor.contains(e.target)) close(); };
   function close(back) {
     box.remove(); closeMenu = null; setTimeout(later); anchor.setAttribute("aria-expanded", "false");
@@ -334,12 +354,14 @@ function menu(anchor, items, note) {
   closeMenu = close;
   addEventListener("pointerdown", outside, true);
   box.onkeydown = (e) => {
-    const i = btns.indexOf(document.activeElement);
-    const go = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: -1 }[e.key];
-    if (go !== undefined) { e.preventDefault(); btns.at(go % btns.length).focus(); }
+    const typing = e.target === find, i = btns.indexOf(document.activeElement);
+    if (e.isComposing) return;
+    const go = { ArrowDown: i + 1, ArrowUp: typing ? -1 : i - 1, ...(typing ? {} : { Home: 0, End: -1 }) }[e.key];
+    if (go !== undefined) { e.preventDefault(); (find && !typing && go < 0 && e.key === "ArrowUp" ? find : btns.at(go % btns.length))?.focus(); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
     else if (e.key === "Tab") close(true);
-    else if (e.key.length === 1 && e.key !== " ") btns.find((x) => x.textContent.toLowerCase().startsWith(e.key.toLowerCase()))?.focus();
+    else if (typing) { if (e.key === "Enter") { e.preventDefault(); if (find.value.trim()) btns[0]?.click(); } }
+    else if (e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey) find ? find.focus() : btns.find((x) => x.textContent.toLowerCase().startsWith(e.key.toLowerCase()))?.focus();
   };
 }
 const picker = (label, value, lead, items, props = {}) => {
@@ -347,8 +369,12 @@ const picker = (label, value, lead, items, props = {}) => {
   b.onclick = () => menu(b, items(), label);
   return b;
 };
-const projectItems = (current, pick) => [...new Set(["", ...data.focus.projects, ...data.projects, current])]
-  .map((p) => ({ icon: tile(p), label: p || "No project", on: p === current, pick: () => pick(p) }));
+const projectItems = (current, pick) => (q, all) => {
+  const names = [...new Set(q ? [...data.projects, current].filter((p) => p && matches(q)(p)) : ["", ...shortlist(), ...(all ? data.projects : []), current])];
+  const items = names.map((p) => ({ icon: tile(p), label: p || "No project", on: p === current, pick: () => pick(p) }));
+  if (!q && data.projects.some((p) => !names.includes(p))) items.push({ icon: icon("dots", 18), label: `Show all ${data.projects.length} projects`, all: true });
+  return items;
+};
 const columnItems = (t) => COLUMNS.filter(([k]) => k !== "running" || t.thread)
   .map(([k, name]) => ({ icon: glyph(k), label: name, on: k === t.status, pick: () => move(t, k) }));
 const modelOf = (t) => data.models.find((m) => m.id === t.model);
@@ -373,6 +399,35 @@ const move = attempt(async (t, status) => {
   const { id, status: was } = t;
   await patch(id, { status });
   toast(`Moved to ${COLS[status]}.`, "Undo", attempt(() => patch(id, { status: was })));
+});
+const moveTo = attempt(async (t, project) => {
+  if (t.project === project) return;
+  const { id, project: was } = t;
+  await patch(id, { project });
+  toast(`Moved to ${project || "No project"}.${t.thread && was ? ` Its thread stays in ${was} in T3 Code.` : ""}`, "Undo", attempt(() => patch(id, { project: was })));
+});
+// Cards and sidebar rows can be dropped on a column, or on a project in the sidebar.
+const drags = (t, box = (n) => n) => ({
+  draggable: true,
+  ondragstart: (e) => {
+    const n = box(e.currentTarget);
+    e.dataTransfer.setData("text/plain", t.id);
+    e.dataTransfer.effectAllowed = "move";
+    requestAnimationFrame(() => { n.classList.add("drag"); $("#app").classList.add("moving"); });
+  },
+  ondragend: (e) => { box(e.currentTarget).classList.remove("drag"); $("#app").classList.remove("moving"); },
+});
+const drops = (put) => ({
+  ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add("over"); },
+  ondragleave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("over"); },
+  ondrop: (e) => {
+    e.preventDefault();
+    e.currentTarget.classList.remove("over");
+    dragging = held = false;
+    const t = task(e.dataTransfer.getData("text/plain"));
+    if (t) put(t, e.currentTarget);
+    $("#app").classList.remove("moving");
+  },
 });
 const remove = attempt(async (t) => {
   const { id } = t;
@@ -481,13 +536,24 @@ function taskIcon(t, live) {
   const k = kind(t);
   return el("span", { className: `ico${t.status === "running" ? ` ${k}` : ""}` }, taskRing(t, 16, live), el("span", { className: "sr", textContent: STATES[k] || COLS[k] }));
 }
+// Kept between redraws, so typing isn't interrupted.
+const sideFind = el("input", { className: "find", autocomplete: "off", aria: { label: "Search projects" }, onkeydown: (e) => {
+  if (e.key !== "Escape" || !sideFind.value) return;
+  e.stopPropagation();
+  sideFind.value = "";
+  sideFind.oninput();
+} });
 function drawSide() {
   const scroll = $("#groups")?.scrollTop || 0, high = $("#waiting")?.scrollTop || 0;
   const focus = data.focus.projects;
   const all = !focus.length || S.filter === "all" || (S.filter !== "today" && !focus.includes(S.filter));
-  const names = [...new Set([...focus, ...data.tasks.filter((t) => all || (t.status === "running" && !waits(t))).map((t) => t.project).sort()])].filter(Boolean);
+  const unique = (list) => [...new Set(list)].filter(Boolean);
+  const projectsOf = (ok) => data.tasks.filter(ok).map((t) => t.project).sort();
+  const near = unique([...focus, ...(all ? data.usual : []), ...projectsOf((t) => t.status === "running" && !waits(t))]);
+  const far = all ? unique(projectsOf((t) => t.status !== "done")).filter((p) => !near.includes(p)) : [];
+  const names = S.more || far.length < 3 ? [...near, ...far] : near;
   const row = (t) => el("button", {
-    className: `row${waits(t) ? " hot" : ""}`, title: t.title, dataset: { id: t.id }, onclick: () => openTask(t.id),
+    className: `row${waits(t) ? " hot" : ""}`, title: t.title, dataset: { id: t.id }, onclick: () => openTask(t.id), ...drags(t),
     aria: { current: S.view === "task" && S.open === t.id ? "page" : null },
   }, t.status === "done" ? tile(t.project) : taskIcon(t), el("span", { className: "cut", textContent: t.title }),
     waits(t) ? [el("span", { className: "sr", textContent: `, ${t.project || "no project"}` }), tile(t.project)]
@@ -496,15 +562,26 @@ function drawSide() {
     const open = data.tasks.filter((t) => t.project === p && t.status !== "done");
     const rows = open.filter((t) => !waits(t)).sort(byRank); // waiting tasks are listed above instead
     if (!rows.length && !p) return null;
-    const shut = S.shut.has(p);
-    return el("section", { className: `grp${shut ? " shut" : ""}`, aria: { label: p || "No project" } },
+    const shut = S.shut.has(p) && !S.find;
+    return el("section", { className: `grp${shut ? " shut" : ""}`, ...drops((t) => moveTo(t, p)), aria: { label: p || "No project" } },
       el("div", { className: "grp-h" },
         el("button", { onclick: () => { shut ? S.shut.delete(p) : S.shut.add(p); keepFocus($("#side"), drawSide); }, aria: { expanded: String(!shut) } }, tile(p), el("span", { className: "cut", textContent: p || "No project" }), icon("down", 13, "chev")),
         el("button", { className: "btn icon", title: p ? `Add task to ${p}` : "Add task", onclick: () => openNew(p), aria: { label: p ? `Add task to ${p}` : "Add task without a project" } }, icon("plus", 15))),
       !shut && [rows.map(row),
-        !open.length && el("p", { className: "row more" }, el("span", { className: "ico" }), "No open tasks")]);
+        !open.length && focus.includes(p) && el("p", { className: "row more" }, el("span", { className: "ico" }), "No open tasks")]);
   };
   const past = data.tasks.filter((t) => t.status === "done" && (all || !t.project || names.includes(t.project))).sort(byFinish);
+  const found = () => unique([...data.projects, ...projectsOf(() => true)]).filter(matches(S.find)).sort((a, b) => a.localeCompare(b));
+  const groups = () => el("div", { id: "groups" }, S.find ? [found().map(group), !found().length && el("p", { className: "hintline", textContent: "No project matches. Add its folder to config.json." })] : [
+    !focus.length && el("p", { className: "hintline", textContent: "Choose the few projects you’ll work on today, and the rest stay out of the way." }),
+    names.map(group),
+    far.length > 2 && el("button", { className: "row more", dataset: { id: "more" }, onclick: () => { S.more = !S.more; keepFocus($("#side"), drawSide); }, aria: { expanded: String(S.more) } }, el("span", { className: "ico" }, icon("dots", 15)), S.more ? "Show fewer projects" : `Show ${far.length} more projects`),
+    group(""),
+    past.length > 0 && el("section", { className: "grp", aria: { label: "Done" } },
+      el("button", { className: "row more", dataset: { id: "past" }, onclick: () => { S.showDone = !S.showDone; keepFocus($("#side"), drawSide); if (S.showDone) $('[data-id="past"]').scrollIntoView({ block: "start" }); }, aria: { expanded: String(S.showDone) } }, el("span", { className: "ico" }, glyph("done")), S.showDone ? "Hide done" : `Show ${past.length} done`),
+      S.showDone && past.map(row))]);
+  sideFind.placeholder = `Search ${data.projects.length} projects`;
+  sideFind.oninput = () => { S.find = sideFind.value.trim(); $("#groups").replaceWith(groups()); };
   const waiting = data.tasks.filter(waits).sort(byRank);
   $("#side").replaceChildren(...[
     el("div", { className: "brand" }, "Task board", el("button", { className: "btn icon", title: "Hide sidebar", onclick: toggleSide, aria: { label: "Hide sidebar" } }, icon("panel"))),
@@ -514,11 +591,10 @@ function drawSide() {
     waiting.length > 0 && el("section", { id: "waiting", aria: { label: "Waiting on you" } }, el("h2", { textContent: "Waiting on you" }), waiting.map(row)),
     el("div", { className: "sect" }, el("h2", { textContent: !focus.length ? "Projects" : all ? "All projects" : "Today’s projects" }),
       el("button", { className: "btn", onclick: openPicker, title: "Choose today’s projects" }, icon("sliders", 14), "Choose projects")),
-    el("div", { id: "groups" }, !focus.length && el("p", { className: "hintline", textContent: "Choose the few projects you’ll work on today, and the rest stay out of the way." }),
-      names.map(group), group(""),
-      past.length > 0 && el("section", { className: "grp", aria: { label: "Done" } },
-        el("button", { className: "row more", dataset: { id: "past" }, onclick: () => { S.showDone = !S.showDone; keepFocus($("#side"), drawSide); if (S.showDone) $('[data-id="past"]').scrollIntoView({ block: "start" }); }, aria: { expanded: String(S.showDone) } }, el("span", { className: "ico" }, glyph("done")), S.showDone ? "Hide done" : `Show ${past.length} done`),
-        S.showDone && past.map(row))),
+    (data.projects.length > FEW || S.find) && sideFind,
+    groups(),
+    el("button", { id: "elsewhere", className: "row", ...drops((t, zone) => menu(zone, projectItems(t.project, (p) => moveTo(t, p)), "Move to project")), aria: { expanded: "false" } }, el("span", { className: "ico" }, icon("search", 14)), "Drop here for another project"),
+    data.release && el("a", { id: "release", className: "row", href: data.release.url, target: "_blank", rel: "noreferrer", title: "See what changed" }, el("span", { className: "cut", textContent: `Version ${data.release.version} is available` }), icon("out", 13)),
     el("div", { className: "side-f" }, el("span", { className: "cut", style: { "margin-inline-end": "auto" }, textContent: new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) }),
       el("button", { className: "btn icon", onclick: openLegend, title: "What the rings mean", aria: { label: "What the rings mean" } }, glyph("info")),
       el("button", { className: "btn icon", onclick: flipTheme, title: themeLabel(), aria: { label: themeLabel() } }, icon(isDark() ? "sun" : "moon"))),
@@ -586,9 +662,7 @@ function drawCard(t) {
   const say = running ? plain(t.say) : ["info", "blocked"].includes(t.status) ? t.missing : "";
   const n = count(t);
   const card = el("button", {
-    className: `card${k === "needs-you" ? " ask" : ""}${t.status === "done" ? " past" : ""}`, dataset: { id: t.id }, draggable: true, onclick: () => openTask(t.id),
-    ondragstart: (e) => { e.dataTransfer.setData("text/plain", t.id); e.dataTransfer.effectAllowed = "move"; requestAnimationFrame(() => item.classList.add("drag")); },
-    ondragend: () => item.classList.remove("drag"),
+    className: `card${k === "needs-you" ? " ask" : ""}${t.status === "done" ? " past" : ""}`, dataset: { id: t.id }, onclick: () => openTask(t.id), ...drags(t, () => item),
     oncontextmenu: (e) => { e.preventDefault(); more.click(); },
   },
     taskRing(t, 16, true), el("b", { textContent: t.title }),
@@ -636,9 +710,7 @@ function drawBoard() {
     jump.append(el("button", { title: name, onclick: () => cols[i].scrollIntoView({ inline: "start", block: "nearest" }), aria: { label: `${name}, ${list.length}`, pressed: "false" } }, key === "running" && list.length ? taskIcon(list[0], true) : glyph(key), String(list.length)));
     return el("section", {
       className: `col${open.has(key) ? "" : " rail"}`, dataset: { col: key }, aria: { label: name },
-      ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add("over"); },
-      ondragleave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("over"); },
-      ondrop: (e) => { e.preventDefault(); e.currentTarget.classList.remove("over"); dragging = held = false; const t = task(e.dataTransfer.getData("text/plain")); if (t) move(t, key); },
+      ...drops((t) => move(t, key)),
     }, !open.has(key) ? [
       el("button", { className: "unfold", title: `Open ${name}`, dataset: { fold: key }, onclick: () => setFold(key, "open"), aria: { expanded: "false", label: `Open ${name}, ${list.length} ${list.length === 1 ? "task" : "tasks"}` } },
         glyph(key), el("span", { className: "n", textContent: list.length }), el("span", { className: "v", textContent: name })),
@@ -847,6 +919,12 @@ function draw() {
 // ---------- add task ----------
 // Opens small: a title and a project. It expands into the same brief the task view has, so a task
 // you already understand can be written and started in one go. Closing keeps the draft.
+// A task without a title is named after the first sentence of its goal.
+function titleFrom(goal) {
+  const line = goal.split("\n").map((l) => plain(l.replace(/^\s*([-*+>]|\d+[.)])\s+(\[[ x]\]\s+)?/i, ""))).find(Boolean) || "";
+  const first = (/^.{12,}?[.!?](?=\s+\p{Lu})/u.exec(line)?.[0] || line).replace(/[.:]+$/, "");
+  return first.length <= 80 ? first : `${first.slice(0, 80).replace(/\s+\S*$/, "")}…`;
+}
 let draft = stored("draft", null);
 function openNew(project, full = false) {
   if ($("#new").open || !data) return;
@@ -858,6 +936,7 @@ function openNew(project, full = false) {
   if (t.project && !known(t.project)) t.project = "";
   const wrote = () => FIELDS.some(([k]) => t[k]) || t.model;
   let big = full || !!wrote(), busy = false;
+  const named = () => t.title || titleFrom(t.goal);
   const goes = () => (count(t) === 4 ? "ready" : t.missing ? "info" : "idea");
 
   const title = el("textarea", { className: "ttl", placeholder: "What needs doing?", maxLength: 200, rows: 1, value: t.title, aria: { label: "Title" },
@@ -867,6 +946,7 @@ function openNew(project, full = false) {
       e.preventDefault();
       if (big) fields[0].querySelector("textarea").focus(); else if (e.shiftKey) grow(); else add();
     } });
+  const ask = el("p", { className: "problem", hidden: true, aria: { role: "alert" } });
   const save = (changes) => { Object.assign(t, changes); refresh(); };
   const fields = FIELDS.map((_, i) => editPart(t, i, save));
   const list = el("div", { className: "parts" }, fields), tell = el("div", { className: "tell", aria: { live: "polite" } }), bar = el("div", { className: "bar" });
@@ -875,12 +955,14 @@ function openNew(project, full = false) {
 
   function refresh() {
     if (draft) store("draft", t.title || wrote() ? t : null);
+    title.placeholder = titleFrom(t.goal) || "What needs doing?";
+    if (named()) { ask.hidden = true; title.removeAttribute("aria-invalid"); }
     if (!big) return;
     fields.forEach((f) => f.refresh());
     const n = count(t), done = n === 4;
-    const need = !t.title ? "" : !t.project ? " Choose a project to start it." : !(t.goal || t.context) ? " Add a goal or some context to start it." : "";
-    tell.replaceChildren(ring("brief", { on: parts(t) }), el("span", { textContent: `${n} of 4 parts. Adds to ${COLS[goes()]}.${need}` }), kept ? el("button", { className: "btn", textContent: "Clear draft", onclick: clear }) : "");
-    go.disabled = !t.title || !t.project || !(t.goal || t.context);
+    const need = !named() ? "" : !t.project ? " Choose a project to start it." : !(t.goal || t.context) ? " Add a goal or some context to start it." : "";
+    tell.replaceChildren(ring("brief", { on: parts(t) }), el("span", { textContent: `${n} of 4 parts. Adds to ${COLS[goes()]}.${!t.title && named() ? " The title comes from the goal." : ""}${need}` }), kept ? el("button", { className: "btn", textContent: "Clear draft", onclick: clear }) : "");
+    go.disabled = !named() || !t.project || !(t.goal || t.context);
     go.firstChild.textContent = busy ? "Starting…" : done ? "Start thread" : "Start anyway";
     // One main button at a time: Start once the brief is complete, Add until then.
     const lead = done && !go.disabled;
@@ -893,7 +975,7 @@ function openNew(project, full = false) {
     else bar.replaceChildren(pick, el("button", { className: "btn", onclick: () => grow(), title: "Goal, context, model and effort" }, "Fill in the brief", el("kbd", { textContent: MAC ? "⇧↵" : "Shift ↵" })), addBtn);
     if (!big) addBtn.className = "btn go";
     dlg.classList.toggle("full", big);
-    dlg.replaceChildren(...(big ? [title, list, tell, bar] : [title, bar]));
+    dlg.replaceChildren(...(big ? [title, ask, list, tell, bar] : [title, ask, bar]));
     refresh();
     if (focus) bar.querySelector(`[aria-label^="${focus}"]`)?.focus();
   }
@@ -908,7 +990,7 @@ function openNew(project, full = false) {
   function clear() { draft = null; store("draft", null); dlg.close(); openNew(); }
   // Saves the task. The draft is only dropped once that has worked.
   async function create() {
-    const made = await call("POST", "tasks", { ...t, status: goes() });
+    const made = await call("POST", "tasks", { ...t, title: named(), status: goes() });
     draft = null;
     store("draft", null);
     store("project", t.project);
@@ -917,7 +999,12 @@ function openNew(project, full = false) {
   }
   const lock = (on) => { busy = on; dlg.dataset.busy = on ? "1" : ""; [title, list, bar].forEach((n) => (n.inert = on)); refresh(); };
   async function add() {
-    if (!t.title) return title.focus();
+    if (!named()) {
+      ask.textContent = big ? "Add a title, or fill in the goal to use that." : "Add a title first.";
+      ask.hidden = false;
+      title.setAttribute("aria-invalid", "true");
+      return title.focus();
+    }
     if (busy) return;
     lock(true);
     try {
@@ -982,13 +1069,14 @@ function openLegend() {
 const setFocus = attempt(async (projects) => { await call("PUT", "focus", { projects }); await load(); });
 function openPicker() {
   const dlg = $("#picker");
-  let query = "";
+  const start = shortlist();
+  let query = "", every = false;
   const hint = el("p", { aria: { live: "polite" } }), list = el("div", { id: "picker-list" }), tally = el("span");
   const fill = () => {
     const picked = data.focus.projects, n = picked.length, limit = data.focusLimit;
     hint.textContent = n > limit ? `${n} picked. ${limit} or fewer is easier to finish.` : `Pick up to ${limit}. The rest stay hidden until you need them.`;
     tally.textContent = `${n} of ${limit} picked`;
-    const names = [...new Set([...picked, ...data.projects])].filter((p) => p.toLowerCase().includes(query)).sort((a, b) => a.localeCompare(b));
+    const names = [...new Set([...picked, ...(query || every ? data.projects : start)])].filter(matches(query)).sort((a, b) => a.localeCompare(b));
     list.replaceChildren(...names.map((p) => {
       const open = data.tasks.filter((t) => t.project === p && t.status !== "done").length;
       return el("label", { className: "pick" }, el("input", { type: "checkbox", checked: picked.includes(p), onchange: async (e) => {
@@ -999,11 +1087,12 @@ function openPicker() {
         list.querySelectorAll("input")[names.indexOf(p)]?.focus();
       } }), tile(p), el("span", { className: "cut", textContent: p }), el("span", { className: "end", textContent: open ? `${open} open ${open === 1 ? "task" : "tasks"}` : "No open tasks" }));
     }));
+    if (!query && data.projects.some((p) => !names.includes(p))) list.append(el("button", { className: "show", textContent: `Show all ${data.projects.length} projects`, onclick: () => { every = true; fill(); list.querySelector("input")?.focus(); } }));
     if (!names.length) list.append(el("p", { className: "none-here", textContent: data.projects.length ? "No project matches. Add its folder to config.json." : "No projects yet. Add your folders to config.json." }));
   };
   fill();
   dlg.replaceChildren(el("div", { className: "dlg-h" }, el("h2", { id: "picker-t", textContent: "Today’s projects" }), hint),
-    el("input", { className: "find", placeholder: "Find a project", aria: { label: "Find a project" }, oninput: (e) => { query = e.target.value.trim().toLowerCase(); fill(); } }),
+    el("input", { className: "find", placeholder: "Find a project", aria: { label: "Find a project" }, oninput: (e) => { query = e.target.value.trim(); fill(); } }),
     list, el("div", { className: "dlg-f" }, tally, el("button", { className: "btn go", textContent: "Done", onclick: () => dlg.close() })));
   $("#app").classList.remove("drawer");
   dlg.showModal();
