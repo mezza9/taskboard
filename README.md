@@ -4,12 +4,24 @@ A local board for the work you hand to coding agents. Jot down a rough idea, fil
 
 ![The board, with tasks waiting for an answer listed in the sidebar](docs/board.png)
 
-## Run it
+## Install
 
-You need:
+### 1. Get what it needs
 
-- Node 22 or newer
-- T3 Code running on the same machine, with its `t3` command installed
+- [Node.js](https://nodejs.org) 22 or newer, and [Git](https://git-scm.com).
+- [T3 Code](https://t3.codes/download), open or running in the background, with at least one agent signed in, such as Claude Code or Codex.
+- The `t3` command, which the board uses to start and read threads. If you don't have it, follow [T3 Code's install steps](https://github.com/pingdotgg/t3code#install).
+
+Check that the first and last are ready:
+
+```sh
+node --version   # v22 or newer
+t3 --version
+```
+
+The board has only been tested on macOS. Linux should work. Windows is untested.
+
+### 2. Download and start the board
 
 ```sh
 git clone https://github.com/mezza9/taskboard.git
@@ -17,9 +29,34 @@ cd taskboard
 npm start
 ```
 
-It opens at http://localhost:4747. There are no packages to install. The first run creates `config.json`; add your project folders there.
+The board opens at http://localhost:4747. There are no packages to install, so you can skip `npm install`. Keep the terminal open while you use it, and press **Ctrl+C** to stop.
 
-It has only been tested on macOS. Linux should work. Windows is untested.
+### 3. Add your projects
+
+The first start creates `config.json` in the `taskboard` folder. Point it at your code:
+
+```json
+"projectRoots": ["~/code"],
+"projects": ["~/notes"],
+```
+
+Every folder directly inside a `projectRoots` folder shows up as a project. Use `projects` for single folders. Save the file, and the board picks it up within a few seconds.
+
+### Update
+
+```sh
+git pull
+npm start
+```
+
+Stop the board before you update. Your tasks and `config.json` are left alone. [CHANGELOG.md](CHANGELOG.md) lists what changed.
+
+### If something goes wrong
+
+- **"The t3 command wasn't found on this machine"**: install the `t3` command, or set `T3_BIN` to its full path.
+- **"Couldn't read the thread"** on a card: check that T3 Code is running. The card recovers by itself.
+- **"Port 4747 is already in use"**: the board may already be running. To use another port, run `PORT=4800 npm start`.
+- **No projects to choose from**: check the folder paths in `config.json`.
 
 ## Using it
 
@@ -70,4 +107,8 @@ The server can start agents, so it only listens on this machine and refuses requ
 
 `server.js` is the server and `public/` is the page. There is no build step. `npm test` runs the server against a temporary folder and a stand-in `t3`, so it never starts a real thread.
 
-The interface font is [DM Sans](https://github.com/googlefonts/dm-fonts), under the [SIL Open Font License](public/dm-sans-license.txt).
+Add a line to [CHANGELOG.md](CHANGELOG.md) under "Unreleased" for anything a user would notice.
+
+## License
+
+[MIT](LICENSE). The interface font, [DM Sans](https://github.com/googlefonts/dm-fonts), has its own license: the [SIL Open Font License](public/dm-sans-license.txt).
