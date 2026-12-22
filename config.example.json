@@ -2,6 +2,7 @@
   "projectRoots": ["~/dev", "~/code", "~/projects"],
   "projects": [],
   "focusLimit": 5,
+  "checkForUpdates": true,
   "models": [
     { "id": "claude-opus-5-6", "name": "Claude Opus 5.6", "provider": "claudeAgent", "effortOption": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"] },
     { "id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6", "provider": "claudeAgent", "effortOption": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"] },
