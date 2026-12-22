@@ -1,0 +1,8 @@
+{
+  "name": "taskboard",
+  "description": "A local board for collecting tasks and starting them as T3 Code threads",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node server.js --open", "test": "node --test test.js" }
+}

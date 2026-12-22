@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task board</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" type="module"></script>
+</head>
+<body>
+<div id="app">
+  <aside id="side" aria-label="Tasks by project"></aside>
+  <div id="scrim"></div>
+  <div id="pane">
+    <header id="head"></header>
+    <p id="notice" hidden></p>
+    <main id="main"></main>
+  </div>
+</div>
+<dialog id="new" aria-label="Add task"></dialog>
+<dialog id="cmd" aria-label="Command menu">
+  <input id="cmd-q" placeholder="Find a task or action" aria-label="Find a task or action" role="combobox" aria-expanded="true" aria-controls="cmd-list" autocomplete="off">
+  <div id="cmd-list" role="listbox" aria-label="Results"></div>
+</dialog>
+<dialog id="picker" aria-labelledby="picker-t"></dialog>
+<dialog id="legend" aria-labelledby="legend-t"></dialog>
+<div id="toast" role="status" popover="manual"></div>
+</body>
+</html>
